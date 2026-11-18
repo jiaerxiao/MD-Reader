@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import SwiftUI
 import Testing
 @testable import MDReader
 
@@ -143,6 +144,107 @@ struct WorkspaceTests {
         button.performClick(nil)
         #expect(workspace.tabs.isEmpty)
         #expect(workspace.activeID == nil)
+    }
+    @MainActor @Test func hostedTabBarMouseHitTargetsCloseButton() async throws {
+        _ = NSApplication.shared
+        let root = try fixture(); defer { try? FileManager.default.removeItem(at: root) }
+        let a = try write(root, "README.md"), b = try write(root, "REPORT.md")
+        let suite = "mdreader-tests-\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let workspace = Workspace(recent: RecentStore(defaults: defaults))
+        defer { workspace.shutdown() }
+        workspace.open(a); workspace.open(b)
+        let window = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 1000, height: 700), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let host = NSHostingView(rootView: WorkspaceView(workspace: workspace))
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        try await Task.sleep(for: .milliseconds(250))
+        host.layoutSubtreeIfNeeded()
+        func buttons(_ view: NSView) -> [CloseTabNativeButton] {
+            if let button = view as? CloseTabNativeButton { return [button] }
+            var found: [CloseTabNativeButton] = []
+            for child in view.subviews { found.append(contentsOf: buttons(child)) }
+            return found
+        }
+        #expect(buttons(host).count == 2)
+        for index in 0..<2 {
+            host.layoutSubtreeIfNeeded()
+            let button = try #require(buttons(host).first)
+            let center = button.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), to: host)
+            let target = host.hitTest(host.convert(center, to: host.superview))
+            #expect(target === button, "The complete window must route the click to the close button")
+            guard target === button else { continue }
+            let location = button.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), to: nil)
+            let down = NSEvent.mouseEvent(with: .leftMouseDown, location: location, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, eventNumber: index * 2 + 1, clickCount: 1, pressure: 1)!
+            let up = NSEvent.mouseEvent(with: .leftMouseUp, location: location, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime + 0.01, windowNumber: window.windowNumber, context: nil, eventNumber: index * 2 + 2, clickCount: 1, pressure: 0)!
+            let count = workspace.tabs.count
+            window.sendEvent(down)
+            window.sendEvent(up)
+            try await Task.sleep(for: .milliseconds(250))
+            #expect(workspace.tabs.count == count - 1, "Actual window mouse events must close the tab")
+        }
+        #expect(workspace.tabs.isEmpty)
+
+    }
+    @MainActor @Test func folderOpenedAfterEmptyWindowUpdatesDocumentTabs() async throws {
+        _ = NSApplication.shared
+        let root = try fixture(); defer { try? FileManager.default.removeItem(at: root) }
+        let a = try write(root, "README.md"), b = try write(root, "REPORT.md")
+        let suite = "mdreader-tests-\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let workspace = Workspace(recent: RecentStore(defaults: defaults))
+        defer { workspace.shutdown() }
+        let window = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 1000, height: 700), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let host = NSHostingView(rootView: WorkspaceView(workspace: workspace))
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(window.tabbingMode == .disallowed)
+        #expect(NSWindow.allowsAutomaticWindowTabbing == false)
+        #expect(workspace.tabs.isEmpty)
+        workspace.openFolder(root)
+        workspace.open(a)
+        try await Task.sleep(for: .milliseconds(250))
+        host.layoutSubtreeIfNeeded()
+        func labels(_ view: NSView) -> [String] {
+            var found: [String] = []
+            if let button = view as? NSButton, !button.title.isEmpty { found.append(button.title) }
+            for child in view.subviews { found.append(contentsOf: labels(child)) }
+            return found
+        }
+        #expect(labels(host).contains("README.md"))
+        workspace.open(b)
+        try await Task.sleep(for: .milliseconds(250))
+        host.layoutSubtreeIfNeeded()
+        #expect(labels(host).contains("README.md"))
+        #expect(labels(host).contains("REPORT.md"))
+        #expect(workspace.activeID == b.path)
+        workspace.activate(a.path)
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(workspace.active?.url == a)
+        let anotherFolder = root.appendingPathComponent("another")
+        let c = try write(root, "another/third.md")
+        workspace.openFolder(anotherFolder)
+        workspace.open(c)
+        try await Task.sleep(for: .milliseconds(250))
+        host.layoutSubtreeIfNeeded()
+        #expect(labels(host).contains("third.md"))
+        #expect(workspace.tabs.count == 3)
+        #expect(window.tabGroup?.isTabBarVisible != true)
+    }
+    @MainActor @Test func windowTabMenusRemovedWithoutRemovingDocumentCommands() {
+        let menu = NSMenu(title: "View")
+        menu.addItem(withTitle: "Show All Tabs", action: #selector(NSWindow.toggleTabOverview(_:)), keyEquivalent: "")
+        menu.addItem(withTitle: "Show Tab Bar", action: #selector(NSWindow.toggleTabBar(_:)), keyEquivalent: "")
+        menu.addItem(withTitle: "Enter Full Screen", action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "")
+        ReaderWindowPolicy.removeWindowTabCommands(from: menu)
+        #expect(menu.items.map(\.title) == ["Enter Full Screen"])
     }
     @Test func largeTreeDoesNotReadDocumentBodies() throws {
         let root = try fixture(); defer { try? FileManager.default.removeItem(at: root) }

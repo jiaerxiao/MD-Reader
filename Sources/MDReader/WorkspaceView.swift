@@ -7,6 +7,7 @@ extension FocusedValues {
     var workspace: Workspace? { get { self[WorkspaceKey.self] } set { self[WorkspaceKey.self] = newValue } }
 }
 @main struct MDReaderApp: App {
+    @NSApplicationDelegateAdaptor(ReaderAppDelegate.self) private var delegate
     var body: some Scene {
         WindowGroup(id: "reader") { WorkspaceView().frame(minWidth: 640, minHeight: 440) }
             .defaultSize(width: 1000, height: 760)
@@ -43,7 +44,8 @@ struct ReaderCommands: Commands {
     }
 }
 struct WorkspaceView: View {
-    @StateObject private var workspace = Workspace()
+    @StateObject private var workspace: Workspace
+    init(workspace: Workspace = Workspace()) { _workspace = StateObject(wrappedValue: workspace) }
     @State private var showSidebar = true
     @AppStorage("sidebarWidth") private var width = 260.0
     @State private var startWidth: Double?
@@ -154,34 +156,98 @@ private struct WelcomeView: View {
         if folder { workspace.openFolder(url, restore: true) } else { workspace.open(url) }
     }
 }
-private struct TabBar: View {
+struct TabBar: View {
     @ObservedObject var workspace: Workspace
     var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView(.horizontal) {
-                HStack(spacing: 4) {
-                    ForEach(workspace.tabs) { tab in
-                        HStack(spacing: 4) {
-                            Button { workspace.activate(tab.id) } label: {
-                                Text(tab.url.lastPathComponent)
-                                    .lineLimit(1).truncationMode(.middle)
-                                    .frame(width: 146, height: 36, alignment: .leading)
-                                    .contentShape(Rectangle())
-                            }.buttonStyle(.plain)
-                            TabCloseButton(title: tab.url.lastPathComponent) { workspace.close(tab.id) }
-                                .frame(width: 24, height: 24)
-                        }
-                        .font(.system(size: 12))
-                        .padding(.horizontal, 8)
-                        .frame(width: 190, height: 36)
-                        .background(tab.id == workspace.activeID ? Color.accentColor.opacity(0.13) : Color.secondary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6))
-                            .help(tab.url.path).id(tab.id)
-                    }
-                }.padding(6)
-            }.scrollIndicators(.hidden)
-                .onChange(of: workspace.activeID) { _, id in if let id { withAnimation { proxy.scrollTo(id) } } }
+        NativeTabStrip(workspace: workspace).frame(height: 48)
+    }
+}
+private struct NativeTabStrip: NSViewRepresentable {
+    @ObservedObject var workspace: Workspace
+    func makeNSView(context: Context) -> NativeTabStripView { NativeTabStripView() }
+    func updateNSView(_ view: NativeTabStripView, context: Context) { view.update(workspace) }
+}
+final class NativeTabStripView: NSView {
+    private let scroll = NSScrollView()
+    private let strip = NSView()
+    private var signature = ""
+    private weak var workspace: Workspace?
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        scroll.drawsBackground = false
+        scroll.hasHorizontalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.scrollerStyle = .overlay
+        scroll.borderType = .noBorder
+        scroll.documentView = strip
+        addSubview(scroll)
+    }
+    convenience init() { self.init(frame: NSRect(x: 0, y: 0, width: 600, height: 48)) }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    override func layout() {
+        super.layout()
+        scroll.frame = bounds
+    }
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        signature = ""
+        if let workspace { update(workspace) }
+    }
+    func update(_ workspace: Workspace) {
+        self.workspace = workspace
+        let next = workspace.tabs.map(\.id).joined(separator: "\n") + "|" + (workspace.activeID ?? "")
+        guard signature != next else { return }
+        signature = next
+        strip.subviews.forEach { $0.removeFromSuperview() }
+        strip.frame = NSRect(x: 0, y: 0, width: max(1, workspace.tabs.count * 194 + 8), height: 48)
+        for (index, tab) in workspace.tabs.enumerated() {
+            let item = NSView(frame: NSRect(x: index * 194 + 6, y: 6, width: 190, height: 36))
+            item.wantsLayer = true
+            item.layer?.cornerRadius = 6
+            let selected = tab.id == workspace.activeID
+            item.layer?.backgroundColor = (selected ? NSColor.controlAccentColor.withAlphaComponent(0.14) : NSColor.secondaryLabelColor.withAlphaComponent(0.04)).cgColor
+            let select = TabSelectNativeButton(frame: NSRect(x: 8, y: 0, width: 146, height: 36))
+            select.title = tab.url.lastPathComponent
+            select.font = .systemFont(ofSize: 12)
+            select.alignment = .left
+            select.lineBreakMode = .byTruncatingMiddle
+            select.isBordered = false
+            select.toolTip = tab.url.path
+            select.selectAction = { [weak workspace, weak self] in
+                guard let workspace else { return }
+                workspace.activate(tab.id)
+                self?.update(workspace)
+            }
+            item.addSubview(select)
+            let close = CloseTabNativeButton()
+            close.frame = NSRect(x: 158, y: 6, width: 24, height: 24)
+            close.toolTip = "关闭 " + tab.url.lastPathComponent
+            close.setAccessibilityLabel(close.toolTip)
+            close.closeAction = { [weak workspace, weak self] in
+                guard let workspace else { return }
+                workspace.close(tab.id)
+                self?.update(workspace)
+            }
+            item.addSubview(close)
+            strip.addSubview(item)
+            if selected {
+                DispatchQueue.main.async { [weak self, weak item] in
+                    guard let self, let item, item.superview === self.strip else { return }
+                    self.strip.scrollToVisible(item.frame)
+                }
+            }
         }
     }
+}
+private final class TabSelectNativeButton: NSButton {
+    var selectAction: (() -> Void)?
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        target = self; action = #selector(selectTab)
+        setButtonType(.momentaryPushIn)
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    @objc private func selectTab() { selectAction?() }
 }
 private struct WorkspaceSidebar: View {
     @ObservedObject var workspace: Workspace
@@ -368,7 +434,7 @@ private struct ScrollPositionBridge: NSViewRepresentable {
 }
 
 // Intercept these keys before the system's Close Window menu command.
-private struct WindowShortcuts: NSViewRepresentable {
+struct WindowShortcuts: NSViewRepresentable {
     let workspace: Workspace
     func makeNSView(context: Context) -> ShortcutView { ShortcutView(workspace: workspace) }
     func updateNSView(_ view: ShortcutView, context: Context) { view.workspace = workspace }
@@ -394,24 +460,16 @@ private struct WindowShortcuts: NSViewRepresentable {
                 return handled ? nil : event
             }
         }
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let window { ReaderWindowPolicy.configure(window) }
+        }
         required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
         func removeMonitor() { if let monitor { NSEvent.removeMonitor(monitor); self.monitor = nil } }
         deinit { if let monitor { NSEvent.removeMonitor(monitor) } }
     }
 }
 
-// A native button gives the close control its own full 24pt hit region,
-// independent of the adjacent SwiftUI tab-selection button.
-struct TabCloseButton: NSViewRepresentable {
-    let title: String
-    let action: () -> Void
-    func makeNSView(context: Context) -> CloseTabNativeButton { CloseTabNativeButton() }
-    func updateNSView(_ button: CloseTabNativeButton, context: Context) {
-        button.closeAction = action
-        button.toolTip = "关闭 " + title
-        button.setAccessibilityLabel("关闭 " + title)
-    }
-}
 final class CloseTabNativeButton: NSButton {
     var closeAction: (() -> Void)?
     init() {
@@ -426,5 +484,13 @@ final class CloseTabNativeButton: NSButton {
         action = #selector(closeTab)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled else { return }
+        // Close on press: do not enter NSButton's modal tracking loop inside a scroll view.
+        let action = closeAction
+        DispatchQueue.main.async { action?() }
+    }
+    override func mouseUp(with event: NSEvent) { }
     @objc private func closeTab() { closeAction?() }
 }
