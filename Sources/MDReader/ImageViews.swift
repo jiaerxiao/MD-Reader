@@ -67,7 +67,11 @@ private struct DocumentImage: View {
         }
         .onGeometryChange(for: Bool.self) { geometry in
             let rect = geometry.frame(in: .global)
-            let height = NSApp.keyWindow?.contentView?.bounds.height ?? 900
+            // onGeometryChange 的 transform 是 Sendable 闭包，但始终在主线程调用；
+            // 这里访问主 actor 隔离的 AppKit 属性需显式断言。
+            let height = MainActor.assumeIsolated {
+                NSApp.keyWindow?.contentView?.bounds.height ?? 900
+            }
             return rect.maxY > -300 && rect.minY < height + 300
         } action: { visible = $0 }
         .task(id: "\(url?.absoluteString ?? "")|\(visible)|\(retry)") {

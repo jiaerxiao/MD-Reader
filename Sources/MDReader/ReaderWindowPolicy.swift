@@ -14,6 +14,12 @@ import AppKit
     static func configure(_ window: NSWindow) {
         NSWindow.allowsAutomaticWindowTabbing = false
         window.tabbingMode = .disallowed
+        // Draw our own toolbar row under the floating traffic lights.
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.styleMask.insert(.fullSizeContentView)
+        // Startup shows the welcome page instead of restoring previous windows.
+        window.isRestorable = false
         // Separate a restored system window group without closing any reading windows.
         if let group = window.tabGroup {
             group.isOverviewVisible = false

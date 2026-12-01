@@ -78,7 +78,7 @@ struct DocumentContent: Sendable {
         return Self(text: text, headings: order.map { OutlineHeading(id: $0, title: titles[$0] ?? "", level: levels[$0] ?? 1) }, modified: try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
     }
 }
-@MainActor final class DocumentTab: ObservableObject, Identifiable {
+@MainActor final class OpenDocument: ObservableObject, Identifiable {
     let url: URL
     nonisolated var id: String { url.path }
     @Published var content: DocumentContent?
@@ -113,7 +113,6 @@ struct DocumentContent: Sendable {
 }
 
 struct FolderSession: Codable {
-    var paths: [String]
     var active: String?
 }
 @MainActor final class RecentStore: ObservableObject {
@@ -128,14 +127,23 @@ struct FolderSession: Codable {
         folders = defaults.stringArray(forKey: "recentFolders") ?? []
         sessions = defaults.data(forKey: "folderSessions").flatMap { try? JSONDecoder().decode([String: FolderSession].self, from: $0) } ?? [:]
     }
-    func recordFile(_ url: URL) { files.removeAll { $0 == url.path }; files.insert(url.path, at: 0); files = Array(files.prefix(10)); defaults.set(files, forKey: "recent") }
+    func recordFile(_ url: URL) {
+        let path = url.path
+        // Keep the visible top-3 stable while the user switches among those entries;
+        // only a new entry moves to the front and evicts the oldest one.
+        if files.prefix(3).contains(path) { return }
+        files.removeAll { $0 == path }
+        files.insert(path, at: 0)
+        files = Array(files.prefix(10))
+        defaults.set(files, forKey: "recent")
+    }
     func recordFolder(_ url: URL) {
         folders.removeAll { $0 == url.path }; folders.insert(url.path, at: 0); folders = Array(folders.prefix(10))
         sessions = sessions.filter { folders.contains($0.key) }
         defaults.set(folders, forKey: "recentFolders"); persist()
     }
     func session(_ url: URL) -> FolderSession? { sessions[url.path] }
-    func save(_ url: URL, paths: [String], active: String?) { sessions[url.path] = FolderSession(paths: paths, active: active); persist() }
+    func save(_ url: URL, active: String?) { sessions[url.path] = FolderSession(active: active); persist() }
     private func persist() { defaults.set(try? JSONEncoder().encode(sessions), forKey: "folderSessions") }
 }
 
@@ -164,20 +172,23 @@ struct FolderSession: Codable {
 }
 
 @MainActor final class Workspace: ObservableObject {
-    @Published var tabs: [DocumentTab] = []
-    @Published var activeID: String?
+    @Published var document: OpenDocument?
     @Published var folder: URL?
     @Published var nodes: [FileNode] = []
     @Published var scanning = false
     @Published var folderError: String?
     @Published var sidebarMode = 0
     @Published var query = ""
-    @Published var error: String?
+    @Published private(set) var canGoBack = false
+    @Published private(set) var canGoForward = false
     let recent: RecentStore
+    // Documents stay cached within the run so reading position survives navigation.
+    var cache: [String: OpenDocument] = [:]
+    private var backStack: [String] = []
+    private var forwardStack: [String] = []
     private var watcher: FolderWatcher?
     private var scanTask: Task<Void, Never>?
     private var scanGeneration = 0
-    var active: DocumentTab? { tabs.first { $0.id == activeID } }
     init(recent: RecentStore = .shared) { self.recent = recent }
     func choose(folder: Bool = false) {
         let panel = NSOpenPanel(); panel.canChooseDirectories = folder; panel.canChooseFiles = !folder
@@ -193,38 +204,41 @@ struct FolderSession: Codable {
     }
     func open(_ url: URL) {
         let url = url.standardizedFileURL
-        if !tabs.contains(where: { $0.id == url.path }) { tabs.append(DocumentTab(url: url)) }
-        activate(url.path); recent.recordFile(url)
+        show(url, pushHistory: true)
+        recent.recordFile(url)
         if folder == nil { sidebarMode = 1 }
     }
-    func activate(_ id: String) {
-        if activeID != id { active?.cancel() }
-        activeID = id; active?.refresh(); saveSession()
+    func goBack() {
+        guard let previous = backStack.popLast() else { return }
+        if let current = document { forwardStack.append(current.id) }
+        show(URL(fileURLWithPath: previous), pushHistory: false)
     }
-    func close(_ id: String) {
-        guard let index = tabs.firstIndex(where: { $0.id == id }) else { return }
-        tabs[index].cancel(); tabs.remove(at: index)
-        if activeID == id {
-            activeID = tabs.isEmpty ? nil : tabs[min(index, tabs.count - 1)].id
-            active?.refresh()
+    func goForward() {
+        guard let next = forwardStack.popLast() else { return }
+        if let current = document { backStack.append(current.id) }
+        show(URL(fileURLWithPath: next), pushHistory: false)
+    }
+    private func show(_ url: URL, pushHistory: Bool) {
+        let path = url.path
+        if document?.id == path { document?.refresh(); return }
+        if pushHistory, let current = document {
+            backStack.append(current.id)
+            forwardStack = []
         }
+        document?.cancel()
+        let doc = cache[path] ?? OpenDocument(url: url)
+        cache[path] = doc
+        document = doc
+        doc.refresh()
+        canGoBack = !backStack.isEmpty
+        canGoForward = !forwardStack.isEmpty
         saveSession()
-    }
-    func cycle(_ delta: Int) {
-        guard !tabs.isEmpty else { return }
-        let index = tabs.firstIndex { $0.id == activeID } ?? 0
-        activate(tabs[(index + delta + tabs.count) % tabs.count].id)
     }
     func openFolder(_ url: URL, restore: Bool = false) {
         saveSession(); watcher?.stop()
         folder = url.standardizedFileURL; query = ""; sidebarMode = 0; nodes = []
-        if restore, let session = recent.session(url) {
-            let paths = session.paths.filter { isMarkdown(URL(fileURLWithPath: $0)) }
-            for path in paths where !tabs.contains(where: { $0.id == path }) { tabs.append(DocumentTab(url: URL(fileURLWithPath: path))) }
-            let restored = paths.compactMap { path in tabs.first { $0.id == path } }
-            tabs = restored + tabs.filter { !paths.contains($0.id) }
-            if let id = session.active, tabs.contains(where: { $0.id == id }) { activate(id) }
-            else if activeID == nil, let first = tabs.first { activate(first.id) }
+        if restore, let path = recent.session(url)?.active, isMarkdown(URL(fileURLWithPath: path)) {
+            show(URL(fileURLWithPath: path), pushHistory: false)
         }
         recent.recordFolder(url); rescan()
         watcher = FolderWatcher(url: url) { [weak self] in self?.rescan() }
@@ -247,6 +261,6 @@ struct FolderSession: Codable {
             }
         }
     }
-    func saveSession() { if let folder { recent.save(folder, paths: tabs.map(\.id), active: activeID) } }
-    func shutdown() { saveSession(); watcher?.stop(); watcher = nil; scanTask?.cancel(); tabs.forEach { $0.cancel() } }
+    func saveSession() { if let folder { recent.save(folder, active: document?.id) } }
+    func shutdown() { saveSession(); watcher?.stop(); watcher = nil; scanTask?.cancel(); cache.values.forEach { $0.cancel() } }
 }

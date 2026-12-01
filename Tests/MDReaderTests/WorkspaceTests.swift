@@ -4,6 +4,14 @@ import SwiftUI
 import Testing
 @testable import MDReader
 
+@MainActor private func fieldValues(_ view: NSView) -> [String] {
+    var found: [String] = []
+    if let field = view as? NSTextField, !field.stringValue.isEmpty { found.append(field.stringValue) }
+    if let button = view as? NSButton, !button.title.isEmpty { found.append(button.title) }
+    for child in view.subviews { found.append(contentsOf: fieldValues(child)) }
+    return found
+}
+
 struct WorkspaceTests {
     private func fixture() throws -> URL {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -32,7 +40,7 @@ struct WorkspaceTests {
         #expect(filtered[0].children?.map { $0.url.lastPathComponent } == ["README.MD"])
         #expect(tree.compactMap { $0.filtered("no-match") }.isEmpty)
     }
-    @MainActor @Test func tabOrderingSessionAndIndependentWindows() async throws {
+    @MainActor @Test func documentNavigationHistoryAndSession() async throws {
         let root = try fixture(); defer { try? FileManager.default.removeItem(at: root) }
         let a = try write(root, "a/readme.md"), b = try write(root, "b/readme.md"), c = try write(root, "c.md")
         let suite = "mdreader-tests-\(UUID())"
@@ -45,33 +53,39 @@ struct WorkspaceTests {
         let other = Workspace(recent: recent)
         defer { workspace.shutdown(); other.shutdown() }
         workspace.openFolder(root)
-        workspace.open(a); workspace.open(b); workspace.open(c); workspace.open(a)
-        #expect(workspace.tabs.count == 3)
-        #expect(other.tabs.isEmpty)
-        workspace.close(a.path)
-        #expect(workspace.activeID == b.path)
-        workspace.close(b.path)
-        #expect(workspace.activeID == c.path)
-        workspace.open(a); workspace.open(b)
-        workspace.activate(a.path)
-        workspace.cycle(1); #expect(workspace.activeID == b.path)
-        workspace.cycle(-1); #expect(workspace.activeID == a.path)
+        #expect(workspace.document == nil)
+        workspace.open(a)
+        #expect(workspace.document?.id == a.path)
+        workspace.open(b); workspace.open(c)
+        #expect(workspace.document?.id == c.path)
+        #expect(workspace.canGoBack && !workspace.canGoForward)
+        workspace.goBack()
+        #expect(workspace.document?.id == b.path)
+        workspace.goBack()
+        #expect(workspace.document?.id == a.path)
+        #expect(!workspace.canGoBack)
+        workspace.goForward()
+        #expect(workspace.document?.id == b.path)
+        workspace.open(a)
+        #expect(workspace.document?.id == a.path)
+        #expect(!workspace.canGoForward)
+        #expect(other.document == nil)
         workspace.saveSession()
         let restoredRecent = RecentStore(defaults: defaults)
         let restored = Workspace(recent: restoredRecent)
         defer { restored.shutdown() }
         restored.openFolder(root, restore: true)
-        #expect(restored.tabs.map(\.id) == workspace.tabs.map(\.id))
-        #expect(restored.activeID == a.path)
-        workspace.openFolder(root.appendingPathComponent("b"))
-        #expect(workspace.tabs.count == 3)
-        for id in workspace.tabs.map(\.id) { workspace.close(id) }
-        #expect(workspace.active == nil)
-        #expect(workspace.folder != nil)
+        #expect(restored.document?.id == a.path)
         // Give asynchronous readers time to complete, including same-named documents.
-        for _ in 0..<100 where restored.active?.content == nil { try await Task.sleep(for: .milliseconds(10)) }
-        #expect(restored.active?.url == a)
-        #expect(restored.active?.content?.headings.first?.title == "标题")
+        for _ in 0..<100 where restored.document?.content == nil { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(restored.document?.url == a)
+        #expect(restored.document?.content?.headings.first?.title == "标题")
+        // Navigation history survives across folder switches within the run.
+        workspace.openFolder(root.appendingPathComponent("b"))
+        workspace.goBack()
+        #expect(workspace.document?.id == b.path)
+        workspace.goBack()
+        #expect(workspace.document?.id == a.path)
     }
     @MainActor @Test func cancelledReadsAndLatestFolderWin() async throws {
         let root = try fixture(); defer { try? FileManager.default.removeItem(at: root) }
@@ -83,19 +97,22 @@ struct WorkspaceTests {
         let workspace = Workspace(recent: RecentStore(defaults: defaults)); defer { workspace.shutdown() }
         workspace.openFolder(a.deletingLastPathComponent())
         workspace.openFolder(b.deletingLastPathComponent())
-        workspace.open(a); workspace.open(b)
-        for _ in 0..<200 where workspace.scanning || workspace.active?.content == nil { try await Task.sleep(for: .milliseconds(10)) }
+        workspace.open(b)
+        for _ in 0..<200 where workspace.scanning || workspace.document?.content == nil { try await Task.sleep(for: .milliseconds(10)) }
         #expect(workspace.nodes.map { $0.url.lastPathComponent } == ["new.md"])
-        #expect(workspace.active?.content?.text == "# New")
-        #expect(workspace.tabs.first?.content == nil)
-        workspace.activate(a.path)
-        workspace.close(a.path)
-        #expect(workspace.activeID == b.path)
+        #expect(workspace.document?.content?.text == "# New")
+        // Replacing the open document cancels its in-flight read.
+        workspace.open(a)
+        workspace.open(b)
+        for _ in 0..<50 { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(workspace.cache[a.path]?.content == nil)
+        #expect(workspace.document?.content?.text == "# New")
+        // A deleted file keeps the loaded text and reports the error.
         try FileManager.default.removeItem(at: b)
-        workspace.active?.refresh(force: true)
-        for _ in 0..<100 where workspace.active?.loading == true { try await Task.sleep(for: .milliseconds(10)) }
-        #expect(workspace.active?.content?.text == "# New")
-        #expect(workspace.active?.error != nil)
+        workspace.document?.refresh(force: true)
+        for _ in 0..<100 where workspace.document?.loading == true { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(workspace.document?.content?.text == "# New")
+        #expect(workspace.document?.error != nil)
     }
     @MainActor @Test func recursiveWatcherUpdatesTree() async throws {
         let root = try fixture(); defer { try? FileManager.default.removeItem(at: root) }
@@ -120,79 +137,11 @@ struct WorkspaceTests {
         }
         #expect(workspace.nodes.first?.children?.count == 1)
     }
-    @MainActor @Test func nativeCloseButtonClosesActiveAndBackgroundTabs() throws {
-        let root = try fixture(); defer { try? FileManager.default.removeItem(at: root) }
-        let a = try write(root, "a.md"), b = try write(root, "b.md"), c = try write(root, "c.md")
-        let suite = "mdreader-tests-\(UUID())"
-        let defaults = UserDefaults(suiteName: suite)!
-        defer { defaults.removePersistentDomain(forName: suite) }
-        let workspace = Workspace(recent: RecentStore(defaults: defaults))
-        defer { workspace.shutdown() }
-        workspace.open(a); workspace.open(b); workspace.open(c)
-        _ = NSApplication.shared
-        let button = CloseTabNativeButton()
-        button.closeAction = { workspace.close(b.path) }
-        #expect(button.hitTest(NSPoint(x: 2, y: 2)) === button)
-        #expect(button.hitTest(NSPoint(x: 22, y: 22)) === button)
-        button.performClick(nil)
-        #expect(workspace.tabs.map(\.id) == [a.path, c.path])
-        #expect(workspace.activeID == c.path)
-        button.closeAction = { workspace.close(c.path) }
-        button.performClick(nil)
-        #expect(workspace.activeID == a.path)
-        button.closeAction = { workspace.close(a.path) }
-        button.performClick(nil)
-        #expect(workspace.tabs.isEmpty)
-        #expect(workspace.activeID == nil)
-    }
-    @MainActor @Test func hostedTabBarMouseHitTargetsCloseButton() async throws {
+    @MainActor @Test func folderOpenedAfterEmptyWindowUpdatesDocument() async throws {
         _ = NSApplication.shared
         let root = try fixture(); defer { try? FileManager.default.removeItem(at: root) }
-        let a = try write(root, "README.md"), b = try write(root, "REPORT.md")
-        let suite = "mdreader-tests-\(UUID())"
-        let defaults = UserDefaults(suiteName: suite)!
-        defer { defaults.removePersistentDomain(forName: suite) }
-        let workspace = Workspace(recent: RecentStore(defaults: defaults))
-        defer { workspace.shutdown() }
-        workspace.open(a); workspace.open(b)
-        let window = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 1000, height: 700), styleMask: [.titled], backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        let host = NSHostingView(rootView: WorkspaceView(workspace: workspace))
-        window.contentView = host
-        window.makeKeyAndOrderFront(nil)
-        defer { window.close() }
-        try await Task.sleep(for: .milliseconds(250))
-        host.layoutSubtreeIfNeeded()
-        func buttons(_ view: NSView) -> [CloseTabNativeButton] {
-            if let button = view as? CloseTabNativeButton { return [button] }
-            var found: [CloseTabNativeButton] = []
-            for child in view.subviews { found.append(contentsOf: buttons(child)) }
-            return found
-        }
-        #expect(buttons(host).count == 2)
-        for index in 0..<2 {
-            host.layoutSubtreeIfNeeded()
-            let button = try #require(buttons(host).first)
-            let center = button.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), to: host)
-            let target = host.hitTest(host.convert(center, to: host.superview))
-            #expect(target === button, "The complete window must route the click to the close button")
-            guard target === button else { continue }
-            let location = button.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), to: nil)
-            let down = NSEvent.mouseEvent(with: .leftMouseDown, location: location, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, eventNumber: index * 2 + 1, clickCount: 1, pressure: 1)!
-            let up = NSEvent.mouseEvent(with: .leftMouseUp, location: location, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime + 0.01, windowNumber: window.windowNumber, context: nil, eventNumber: index * 2 + 2, clickCount: 1, pressure: 0)!
-            let count = workspace.tabs.count
-            window.sendEvent(down)
-            window.sendEvent(up)
-            try await Task.sleep(for: .milliseconds(250))
-            #expect(workspace.tabs.count == count - 1, "Actual window mouse events must close the tab")
-        }
-        #expect(workspace.tabs.isEmpty)
-
-    }
-    @MainActor @Test func folderOpenedAfterEmptyWindowUpdatesDocumentTabs() async throws {
-        _ = NSApplication.shared
-        let root = try fixture(); defer { try? FileManager.default.removeItem(at: root) }
-        let a = try write(root, "README.md"), b = try write(root, "REPORT.md")
+        let a = try write(root, "README.md", "# DocA\nmarker-alpha")
+        let b = try write(root, "REPORT.md", "# DocB\nmarker-beta")
         let suite = "mdreader-tests-\(UUID())"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -207,36 +156,52 @@ struct WorkspaceTests {
         try await Task.sleep(for: .milliseconds(200))
         #expect(window.tabbingMode == .disallowed)
         #expect(NSWindow.allowsAutomaticWindowTabbing == false)
-        #expect(workspace.tabs.isEmpty)
+        #expect(workspace.document == nil)
         workspace.openFolder(root)
         workspace.open(a)
-        try await Task.sleep(for: .milliseconds(250))
+        try await Task.sleep(for: .milliseconds(300))
         host.layoutSubtreeIfNeeded()
-        func labels(_ view: NSView) -> [String] {
-            var found: [String] = []
-            if let button = view as? NSButton, !button.title.isEmpty { found.append(button.title) }
-            for child in view.subviews { found.append(contentsOf: labels(child)) }
-            return found
-        }
-        #expect(labels(host).contains("README.md"))
+        #expect(fieldValues(host).contains("marker-alpha"))
         workspace.open(b)
+        try await Task.sleep(for: .milliseconds(300))
+        host.layoutSubtreeIfNeeded()
+        #expect(fieldValues(host).contains("marker-beta"))
+        // Single document pane: the replaced document is unmounted instead of stacking tabs.
+        #expect(!fieldValues(host).contains("marker-alpha"))
+        #expect(workspace.document?.id == b.path)
+        #expect(workspace.canGoBack)
+        workspace.goBack()
         try await Task.sleep(for: .milliseconds(250))
         host.layoutSubtreeIfNeeded()
-        #expect(labels(host).contains("README.md"))
-        #expect(labels(host).contains("REPORT.md"))
-        #expect(workspace.activeID == b.path)
-        workspace.activate(a.path)
-        try await Task.sleep(for: .milliseconds(200))
-        #expect(workspace.active?.url == a)
+        #expect(workspace.document?.id == a.path)
+        #expect(fieldValues(host).contains("marker-alpha"))
+        #expect(!fieldValues(host).contains("marker-beta"))
         let anotherFolder = root.appendingPathComponent("another")
-        let c = try write(root, "another/third.md")
+        let c = try write(root, "another/third.md", "# DocC\nmarker-gamma")
         workspace.openFolder(anotherFolder)
         workspace.open(c)
-        try await Task.sleep(for: .milliseconds(250))
+        try await Task.sleep(for: .milliseconds(300))
         host.layoutSubtreeIfNeeded()
-        #expect(labels(host).contains("third.md"))
-        #expect(workspace.tabs.count == 3)
+        #expect(fieldValues(host).contains("marker-gamma"))
+        #expect(workspace.document?.id == c.path)
+        // No tab bar: the window keeps a single document and disallows system window tabs.
         #expect(window.tabGroup?.isTabBarVisible != true)
+    }
+    @MainActor @Test func recentTopThreeStayStableWhenRevisiting() {
+        let suite = "mdreader-tests-\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let recent = RecentStore(defaults: defaults)
+        let a = URL(fileURLWithPath: "/tmp/a.md"), b = URL(fileURLWithPath: "/tmp/b.md")
+        let c = URL(fileURLWithPath: "/tmp/c.md"), d = URL(fileURLWithPath: "/tmp/d.md")
+        recent.recordFile(a); recent.recordFile(b); recent.recordFile(c)
+        #expect(recent.files == [c.path, b.path, a.path])
+        // Switching among the visible three keeps their order.
+        recent.recordFile(a); recent.recordFile(c); recent.recordFile(b)
+        #expect(recent.files == [c.path, b.path, a.path])
+        // A new entry joins at the front and the oldest leaves the top three.
+        recent.recordFile(d)
+        #expect(Array(recent.files.prefix(3)) == [d.path, c.path, b.path])
     }
     @MainActor @Test func windowTabMenusRemovedWithoutRemovingDocumentCommands() {
         let menu = NSMenu(title: "View")
